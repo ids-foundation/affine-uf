@@ -4,9 +4,11 @@
 use crate::syscall;
 use crate::{
     device::{
-        CSS_CTC_MAX, CSS_CTC_READ, CSS_CTC_SET_EXTENDED, CSS_CTC_WRITE, CSS_ECKD_READ,
-        CSS_ECKD_READ_KEY_DATA, CSS_ECKD_READ_RECORDS, CSS_SENSE_ID, CssDeviceInfo, CssScan,
-        DEVICE_ATTENTION, DEVICE_COMPLETE, DMA_FROM_DEVICE, EckdExtent, EckdRead, EckdReadRecords,
+        CSS_CTC_MAX, CSS_CTC_READ, CSS_CTC_SET_EXTENDED, CSS_CTC_WRITE, CSS_ECKD_FORMAT,
+        CSS_ECKD_READ, CSS_ECKD_READ_KEY_DATA, CSS_ECKD_READ_RECORDS, CSS_ECKD_WRITE,
+        CSS_ECKD_WRITE_KEY_DATA, CSS_SENSE_ID, CssDeviceInfo, CssScan, DEVICE_ATTENTION,
+        DEVICE_COMPLETE, DMA_FROM_DEVICE, EckdExtent, EckdFailure, EckdFormat, EckdRead,
+        EckdReadRecords, EckdWrite,
     },
     object::{Handle, Rights},
     status::StatusCode,
@@ -170,12 +172,84 @@ pub fn map_from_device(
     offset: u64,
     length: u64,
 ) -> Result<u64, StatusCode> {
+    map_dma(device, region, offset, length, DMA_FROM_DEVICE)
+}
+
+/// Bind a Region range for DMA. `direction` is `DMA_FROM_DEVICE`,
+/// `DMA_TO_DEVICE` or `DMA_BIDIRECTIONAL`.
+pub fn map_dma(
+    device: Handle,
+    region: Handle,
+    offset: u64,
+    length: u64,
+    direction: u64,
+) -> Result<u64, StatusCode> {
     syscall::call(
         DEVICE_MAP_DMA,
         device,
-        [region.raw(), offset, length, DMA_FROM_DEVICE],
+        [region.raw(), offset, length, direction],
     )
     .map(|[token, ..]| token)
+}
+
+/// Submit a 3390 update write of the data (`key_and_data == false`) or the
+/// key and data of consecutive existing records. Requires MEDIUM_WRITE.
+pub fn write_3390(
+    device: Handle,
+    write: EckdWrite,
+    key_and_data: bool,
+    timeout_ns: u64,
+) -> Result<u64, StatusCode> {
+    let bytes = write.encode();
+    let operation = if key_and_data {
+        CSS_ECKD_WRITE_KEY_DATA
+    } else {
+        CSS_ECKD_WRITE
+    };
+    submit(
+        device,
+        operation,
+        bytes.as_ptr().addr() as u64,
+        bytes.len() as u64,
+        timeout_ns,
+    )
+}
+
+/// Submit a 3390 format write. Requires MEDIUM_WRITE.
+pub fn format_3390(device: Handle, format: EckdFormat, timeout_ns: u64) -> Result<u64, StatusCode> {
+    let bytes = format.encode();
+    submit(
+        device,
+        CSS_ECKD_FORMAT,
+        bytes.as_ptr().addr() as u64,
+        bytes.len() as u64,
+        timeout_ns,
+    )
+}
+
+/// Collect a 3390 result. On `device_error` the failure record is returned
+/// with the status.
+pub fn collect_3390(
+    device: Handle,
+    ticket: u64,
+) -> Result<[u64; 3], (StatusCode, Option<EckdFailure>)> {
+    let mut record = [0; EckdFailure::BYTES];
+    match syscall::call(
+        TRANSFER_QUERY,
+        device,
+        [
+            ticket,
+            record.as_mut_ptr().addr() as u64,
+            record.len() as u64,
+            0,
+        ],
+    ) {
+        Ok(words) => Ok(words),
+        Err(StatusCode::DEVICE_ERROR) => {
+            Err((StatusCode::DEVICE_ERROR, EckdFailure::decode(record)))
+        }
+        Err(status) => Err((status, None)),
+    }
 }
 
 /// Submit a 3390 data read using `read.count` as the DMA capacity.

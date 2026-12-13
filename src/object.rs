@@ -14,9 +14,13 @@ bitflags::bitflags! {
         const MANAGE = 1 << 5;
         const QUERY  = 1 << 6;
         /// Port badge mutation right. On Region capabilities the same
-        /// type-specific bit is named `WINDOW`.
+        /// type-specific bit is named `WINDOW`, on Device capabilities
+        /// `MEDIUM_WRITE`.
         const SET_BADGE = 1 << 8;
         const WINDOW = 1 << 8;
+        /// On Device capabilities the same type-specific bit authorizes
+        /// operations that change data stored on the device's medium.
+        const MEDIUM_WRITE = 1 << 8;
     }
 }
 

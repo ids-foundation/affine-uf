@@ -6,6 +6,7 @@
 /// R2 names the funding Pool, R3 the object type, R4 the destination slot
 /// and R5 the requested rights. R6 is zero for Space. For CSpace, its low
 /// word is the initial slot count and its high word the maximum slot count.
+/// For Region, R6 is the byte length taken from the Pool's returned frames.
 /// Return the installed handle in R3.
 pub const OBJ_CREATE: u64 = 0x00;
 /// R2 names an object. Return its type, rights and incarnation in R3–R5.
@@ -138,8 +139,10 @@ pub const THREAD_YIELD: u64 = 0xca;
 /// Close the calling Thread. R3 is the exit value and R2 is zero.
 pub const THREAD_EXIT: u64 = 0xcb;
 
-/// R2 names an unconfigured Budget with MANAGE. R3 is its logical CPU,
-/// R4 its quota in nanoseconds, R5 its period, and R6 its priority ceiling.
+/// R2 names an unconfigured Budget with MANAGE. R3 names the parent Budget
+/// with MANAGE, R4 is the quota in nanoseconds, R5 the period and R6 the
+/// priority ceiling. The Budget takes the parent's CPU. Its ceiling, quota
+/// and share of the CPU are bounded by what the parent has left (BUD-1).
 pub const BUDGET_CONFIG: u64 = 0xcc;
 /// R2 names a Thread with QUERY. Return the active Port wait generation
 /// in R3, or zero when there is no published Port wait. R3–R6 are zero on entry.

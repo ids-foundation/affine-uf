@@ -7,10 +7,10 @@ use crate::{
 };
 
 pub const MANIFEST_BYTES: usize = 4096;
-pub const HEADER_BYTES: usize = 32;
+pub const HEADER_BYTES: usize = 48;
 pub const GRANT_BYTES: usize = 16;
 pub const MAX_GRANTS: usize = (MANIFEST_BYTES - HEADER_BYTES) / GRANT_BYTES;
-const VERSION: u64 = 1;
+const VERSION: u64 = 2;
 const IPL_CSS_MAGIC: &[u8; 8] = b"AFNIPLC1";
 pub const IPL_DEVICE_BYTES: usize = 24;
 pub const MAX_GRANTS_WITH_IPL_DEVICE: usize =
@@ -18,7 +18,7 @@ pub const MAX_GRANTS_WITH_IPL_DEVICE: usize =
 
 /// IPL endpoint identity. Acquiring it still requires DeviceInventory authority.
 ///
-/// A v1 manifest can append a 24-byte record after its counted grants.
+/// A manifest can append a 24-byte record after its counted grants.
 /// The record contains the eight-byte ASCII tag AFNIPLC1, then big-endian
 /// device type (u16), device number (u16), CSS inventory ID (u32), path
 /// masks as in CssDeviceInfo::words (u32), and four reserved zero bytes.
@@ -75,12 +75,20 @@ impl IplDevice {
 pub const SIGNED_ROOT_MAGIC: &[u8; 8] = b"AFNROOT1";
 pub const ROOT_SIGNATURE_BYTES: usize = 64;
 
+/// Manifest header, version 2.
+///
+/// The root CPU Budgets (BUD-7) occupy `cpu_budget_count` consecutive slots
+/// from `first_cpu_budget`, one per logical CPU index in order, all at the
+/// generation of `first_cpu_budget`. The slot of a CPU that was not online
+/// when the root task started is empty.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Header {
     pub cpu: u16,
     pub grant_count: u16,
     pub first_vacant: u32,
     pub vacant_count: u32,
+    pub first_cpu_budget: Handle,
+    pub cpu_budget_count: u32,
 }
 
 impl Header {
@@ -91,7 +99,22 @@ impl Header {
         bytes[16..24].copy_from_slice(&u64::from(self.grant_count).to_be_bytes());
         bytes[24..28].copy_from_slice(&self.first_vacant.to_be_bytes());
         bytes[28..32].copy_from_slice(&self.vacant_count.to_be_bytes());
+        bytes[32..40].copy_from_slice(&self.first_cpu_budget.raw().to_be_bytes());
+        bytes[40..44].copy_from_slice(&self.cpu_budget_count.to_be_bytes());
         bytes
+    }
+
+    /// The handle of the root CPU Budget for logical CPU `cpu`, if the
+    /// manifest describes one.
+    pub const fn cpu_budget(&self, cpu: u16) -> Option<Handle> {
+        if cpu as u32 >= self.cpu_budget_count {
+            return None;
+        }
+        let first = self.first_cpu_budget;
+        match first.index().checked_add(cpu as u32) {
+            Some(index) => Some(Handle::new(index, first.generation())),
+            None => None,
+        }
     }
 }
 
@@ -130,7 +153,7 @@ pub struct Manifest<'a> {
 impl<'a> Manifest<'a> {
     pub fn parse(bytes: &'a [u8; MANIFEST_BYTES]) -> Option<Self> {
         let (header, entries) = bytes.split_first_chunk::<HEADER_BYTES>()?;
-        if read_u64(header, 0) != VERSION {
+        if read_u64(header, 0) != VERSION || header[44..] != [0; 4] {
             return None;
         }
         let header = Header {
@@ -138,8 +161,15 @@ impl<'a> Manifest<'a> {
             grant_count: u16::try_from(read_u64(header, 16)).ok()?,
             first_vacant: u32::from_be_bytes(header[24..28].try_into().ok()?),
             vacant_count: u32::from_be_bytes(header[28..32].try_into().ok()?),
+            first_cpu_budget: Handle::from_raw(read_u64(header, 32)),
+            cpu_budget_count: u32::from_be_bytes(header[40..44].try_into().ok()?),
         };
         header.first_vacant.checked_add(header.vacant_count)?;
+        header
+            .first_cpu_budget
+            .index()
+            .checked_add(header.cpu_budget_count)?;
+
         let (entries, trailer) =
             entries.split_at_checked(usize::from(header.grant_count) * GRANT_BYTES)?;
         let (entries, _) = entries.as_chunks::<GRANT_BYTES>();
@@ -180,6 +210,8 @@ mod tests {
                 grant_count: MAX_GRANTS as u16,
                 first_vacant: 255,
                 vacant_count: 1,
+                first_cpu_budget: Handle::new(300, 1),
+                cpu_budget_count: 4,
             }
             .encode(),
         );
@@ -198,6 +230,8 @@ mod tests {
                 grant_count: count as u16,
                 first_vacant: 255,
                 vacant_count: 1,
+                first_cpu_budget: Handle::new(300, 1),
+                cpu_budget_count: 4,
             }
             .encode(),
         );
@@ -231,5 +265,29 @@ mod tests {
             Manifest::parse(&bytes).unwrap().ipl_device(),
             IplDevice::Unavailable
         );
+    }
+
+    #[test]
+    fn cpu_budgets_are_consecutive_and_reserved_bytes_are_zero() {
+        let header = Header {
+            cpu: 2,
+            grant_count: 0,
+            first_vacant: 10,
+            vacant_count: 4,
+            first_cpu_budget: Handle::new(300, 7),
+            cpu_budget_count: 3,
+        };
+        let mut bytes = [0; MANIFEST_BYTES];
+        bytes[..HEADER_BYTES].copy_from_slice(&header.encode());
+        let parsed = Manifest::parse(&bytes).unwrap().header;
+        assert_eq!(parsed, header);
+        assert_eq!(parsed.cpu_budget(0), Some(Handle::new(300, 7)));
+        assert_eq!(parsed.cpu_budget(2), Some(Handle::new(302, 7)));
+        assert_eq!(parsed.cpu_budget(3), None);
+        bytes[47] = 1;
+        assert!(Manifest::parse(&bytes).is_none());
+        bytes[47] = 0;
+        bytes[32..40].copy_from_slice(&Handle::new(u32::MAX, 1).raw().to_be_bytes());
+        assert!(Manifest::parse(&bytes).is_none());
     }
 }
