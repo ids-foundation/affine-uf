@@ -44,6 +44,7 @@ impl StatusCode {
     pub const INTERNAL_FAILURE: Self = Self(32);
     pub const NO_WINDOW_SLOT: Self = Self(33);
     pub const OUT_OF_POOL_RESERVE: Self = Self(34);
+    pub const UNINITIALIZED: Self = Self(35);
 
     pub const fn from_raw(raw: u32) -> Self {
         Self(raw)
@@ -58,7 +59,7 @@ impl StatusCode {
     }
 
     pub const fn is_known(self) -> bool {
-        self.0 <= Self::OUT_OF_POOL_RESERVE.0
+        self.0 <= Self::UNINITIALIZED.0
     }
 }
 

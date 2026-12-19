@@ -190,12 +190,25 @@ pub const REPLY_SEND: u64 = 0x108;
 pub const PORT_REPLY_RECV: u64 = 0x109;
 /// R2 names a Port with WRITE. R3 is a pointer to an IPC-1 message record,
 /// R4 its exact byte length, R5 the absolute monotonic reply deadline, and
-/// R6 is zero. COPY transfers are retained until a receiver commits delivery.
+/// R6 the address of a `RecordOutput` reply descriptor or zero. COPY
+/// transfers are retained until a receiver commits delivery. Return the
+/// reply label in R3, its word count in R4 and its transfer count in R5.
 pub const PORT_CALL_RECORD: u64 = 0x10a;
 /// R2 names a Port with READ. R3 is the output-record address, R4 its byte
 /// capacity, R5 points to four big-endian u32 destination CSpace indices (or
 /// is zero when no transfers can be accepted), and R6 is the receive deadline.
 pub const PORT_RECV_RECORD: u64 = 0x10b;
+/// R2 is a regular reply token of a record call. R3 is a pointer to the
+/// IPC-1 reply record and R4 its exact byte length. R5–R6 are zero.
+pub const PORT_REPLY_RECORD: u64 = 0x10d;
+/// R2 names a detached Reply of a record call. R3–R6 are as for
+/// PORT_REPLY_RECORD. Success, CALL_CANCELLED and BUFFER_TOO_SMALL consume it.
+pub const REPLY_SEND_RECORD: u64 = 0x10e;
+/// Reply to the regular token in R2 with the record at R3 of length R4,
+/// then receive on the same Port. R5 names a capability for that Port with
+/// READ and R6 points to a `RecordOutput` receive descriptor. The receive
+/// waits indefinitely and returns the PORT_RECV_RECORD register results.
+pub const PORT_REPLY_RECV_RECORD: u64 = 0x10f;
 
 /// Label for a Signal received through a Port. Its reply token is zero.
 pub const SIGNAL_LABEL: u64 = u64::MAX;

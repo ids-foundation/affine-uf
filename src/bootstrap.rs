@@ -9,12 +9,16 @@ use crate::{
 pub const MANIFEST_BYTES: usize = 4096;
 pub const HEADER_BYTES: usize = 48;
 pub const GRANT_BYTES: usize = 16;
-pub const MAX_GRANTS: usize = (MANIFEST_BYTES - HEADER_BYTES) / GRANT_BYTES;
-const VERSION: u64 = 2;
+/// The root task's IPL parameters (BOOT-9) occupy the end of the page. The
+/// bound is the longest command line the loader hands over, without its NUL.
+pub const PARAMETER_BYTES: usize = 511;
+pub const PARAMETER_OFFSET: usize = MANIFEST_BYTES - PARAMETER_BYTES;
+pub const MAX_GRANTS: usize = (PARAMETER_OFFSET - HEADER_BYTES) / GRANT_BYTES;
+const VERSION: u64 = 3;
 const IPL_CSS_MAGIC: &[u8; 8] = b"AFNIPLC1";
 pub const IPL_DEVICE_BYTES: usize = 24;
 pub const MAX_GRANTS_WITH_IPL_DEVICE: usize =
-    (MANIFEST_BYTES - HEADER_BYTES - IPL_DEVICE_BYTES) / GRANT_BYTES;
+    (PARAMETER_OFFSET - HEADER_BYTES - IPL_DEVICE_BYTES) / GRANT_BYTES;
 
 /// IPL endpoint identity. Acquiring it still requires DeviceInventory authority.
 ///
@@ -22,7 +26,6 @@ pub const MAX_GRANTS_WITH_IPL_DEVICE: usize =
 /// The record contains the eight-byte ASCII tag AFNIPLC1, then big-endian
 /// device type (u16), device number (u16), CSS inventory ID (u32), path
 /// masks as in CssDeviceInfo::words (u32), and four reserved zero bytes.
-/// Earlier consumers can still read the v1 header and grants.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IplDevice {
     /// Legacy manifest, non-CSS IPL, or no usable CSS identity in the handoff.
@@ -75,7 +78,10 @@ impl IplDevice {
 pub const SIGNED_ROOT_MAGIC: &[u8; 8] = b"AFNROOT1";
 pub const ROOT_SIGNATURE_BYTES: usize = 64;
 
-/// Manifest header, version 2.
+/// Manifest header, version 3.
+///
+/// `parameter_bytes` is the length of the root task's IPL parameters, which
+/// start at `PARAMETER_OFFSET`.
 ///
 /// The root CPU Budgets (BUD-7) occupy `cpu_budget_count` consecutive slots
 /// from `first_cpu_budget`, one per logical CPU index in order, all at the
@@ -89,6 +95,7 @@ pub struct Header {
     pub vacant_count: u32,
     pub first_cpu_budget: Handle,
     pub cpu_budget_count: u32,
+    pub parameter_bytes: u16,
 }
 
 impl Header {
@@ -101,6 +108,7 @@ impl Header {
         bytes[28..32].copy_from_slice(&self.vacant_count.to_be_bytes());
         bytes[32..40].copy_from_slice(&self.first_cpu_budget.raw().to_be_bytes());
         bytes[40..44].copy_from_slice(&self.cpu_budget_count.to_be_bytes());
+        bytes[44..46].copy_from_slice(&self.parameter_bytes.to_be_bytes());
         bytes
     }
 
@@ -144,16 +152,55 @@ impl Grant {
     }
 }
 
+/// The IPL parameters the nucleus does not consume (BOOT-9): words of
+/// printable ASCII separated by single spaces, in the order of the IPL
+/// command line.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Parameters<'a> {
+    text: &'a str,
+}
+
+impl<'a> Parameters<'a> {
+    pub const fn as_str(&self) -> &'a str {
+        self.text
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub fn words(&self) -> impl Iterator<Item = &'a str> {
+        // `split` of an empty text yields one empty word.
+        self.text.split(' ').filter(|word| !word.is_empty())
+    }
+
+    /// The text is words of printable ASCII, single-space separated, with no
+    /// space at either end.
+    fn parse(bytes: &'a [u8]) -> Option<Self> {
+        let printable = bytes.iter().all(|byte| matches!(byte, 0x20..=0x7e));
+        let spaced = !bytes.starts_with(b" ")
+            && !bytes.ends_with(b" ")
+            && !bytes.windows(2).any(|pair| pair == b"  ");
+        if !printable || !spaced {
+            return None;
+        }
+        Some(Self {
+            text: core::str::from_utf8(bytes).ok()?,
+        })
+    }
+}
+
 pub struct Manifest<'a> {
     pub header: Header,
     entries: &'a [[u8; GRANT_BYTES]],
     ipl_device: IplDevice,
+    parameters: Parameters<'a>,
 }
 
 impl<'a> Manifest<'a> {
     pub fn parse(bytes: &'a [u8; MANIFEST_BYTES]) -> Option<Self> {
         let (header, entries) = bytes.split_first_chunk::<HEADER_BYTES>()?;
-        if read_u64(header, 0) != VERSION || header[44..] != [0; 4] {
+        if read_u64(header, 0) != VERSION || header[46..] != [0; 2] {
             return None;
         }
         let header = Header {
@@ -163,6 +210,7 @@ impl<'a> Manifest<'a> {
             vacant_count: u32::from_be_bytes(header[28..32].try_into().ok()?),
             first_cpu_budget: Handle::from_raw(read_u64(header, 32)),
             cpu_budget_count: u32::from_be_bytes(header[40..44].try_into().ok()?),
+            parameter_bytes: u16::from_be_bytes(header[44..46].try_into().ok()?),
         };
         header.first_vacant.checked_add(header.vacant_count)?;
         header
@@ -170,6 +218,12 @@ impl<'a> Manifest<'a> {
             .index()
             .checked_add(header.cpu_budget_count)?;
 
+        let (entries, area) = entries.split_at(PARAMETER_OFFSET - HEADER_BYTES);
+        let (text, unused) = area.split_at_checked(usize::from(header.parameter_bytes))?;
+        if unused.iter().any(|&byte| byte != 0) {
+            return None;
+        }
+        let parameters = Parameters::parse(text)?;
         let (entries, trailer) =
             entries.split_at_checked(usize::from(header.grant_count) * GRANT_BYTES)?;
         let (entries, _) = entries.as_chunks::<GRANT_BYTES>();
@@ -178,7 +232,13 @@ impl<'a> Manifest<'a> {
             header,
             entries,
             ipl_device,
+            parameters,
         })
+    }
+
+    /// The IPL parameters the nucleus did not consume (BOOT-9).
+    pub const fn parameters(&self) -> Parameters<'a> {
+        self.parameters
     }
 
     pub const fn ipl_device(&self) -> IplDevice {
@@ -212,6 +272,7 @@ mod tests {
                 vacant_count: 1,
                 first_cpu_budget: Handle::new(300, 1),
                 cpu_budget_count: 4,
+                parameter_bytes: 0,
             }
             .encode(),
         );
@@ -232,6 +293,7 @@ mod tests {
                 vacant_count: 1,
                 first_cpu_budget: Handle::new(300, 1),
                 cpu_budget_count: 4,
+                parameter_bytes: 0,
             }
             .encode(),
         );
@@ -276,6 +338,7 @@ mod tests {
             vacant_count: 4,
             first_cpu_budget: Handle::new(300, 7),
             cpu_budget_count: 3,
+            parameter_bytes: 0,
         };
         let mut bytes = [0; MANIFEST_BYTES];
         bytes[..HEADER_BYTES].copy_from_slice(&header.encode());
@@ -288,6 +351,68 @@ mod tests {
         assert!(Manifest::parse(&bytes).is_none());
         bytes[47] = 0;
         bytes[32..40].copy_from_slice(&Handle::new(u32::MAX, 1).raw().to_be_bytes());
+        assert!(Manifest::parse(&bytes).is_none());
+    }
+
+    fn with_parameters(text: &[u8]) -> [u8; MANIFEST_BYTES] {
+        let mut bytes = [0; MANIFEST_BYTES];
+        bytes[..HEADER_BYTES].copy_from_slice(
+            &Header {
+                cpu: 0,
+                grant_count: 0,
+                first_vacant: 1,
+                vacant_count: 1,
+                first_cpu_budget: Handle::new(300, 1),
+                cpu_budget_count: 1,
+                parameter_bytes: text.len() as u16,
+            }
+            .encode(),
+        );
+        bytes[PARAMETER_OFFSET..PARAMETER_OFFSET + text.len()].copy_from_slice(text);
+        bytes
+    }
+
+    #[test]
+    fn parameters_are_single_spaced_words_at_the_end_of_the_page() {
+        let bytes = with_parameters(b"console=ttyS0 root=a=b x");
+        let parameters = Manifest::parse(&bytes).unwrap().parameters();
+        assert_eq!(parameters.as_str(), "console=ttyS0 root=a=b x");
+        assert!(parameters.words().eq(["console=ttyS0", "root=a=b", "x"]));
+        let bytes = with_parameters(b"");
+        let parameters = Manifest::parse(&bytes).unwrap().parameters();
+        assert!(parameters.is_empty() && parameters.words().next().is_none());
+        let longest = [b'a'; PARAMETER_BYTES];
+        let bytes = with_parameters(&longest);
+        assert_eq!(
+            Manifest::parse(&bytes).unwrap().parameters().as_str().len(),
+            PARAMETER_BYTES
+        );
+        assert_eq!(PARAMETER_OFFSET + PARAMETER_BYTES, MANIFEST_BYTES);
+    }
+
+    #[test]
+    fn malformed_parameters_are_rejected() {
+        for text in [
+            &b" a"[..],
+            b"a ",
+            b"a  b",
+            b"a\tb",
+            b"a\xffb",
+            b"a\x7fb",
+            b"a\nb",
+        ] {
+            assert!(Manifest::parse(&with_parameters(text)).is_none(), "{text:?}");
+        }
+        // The length may not exceed the area, and bytes after it are zero.
+        let mut bytes = with_parameters(b"abc");
+        bytes[PARAMETER_OFFSET + 3] = b'd';
+        assert!(Manifest::parse(&bytes).is_none());
+        let mut bytes = with_parameters(b"abc");
+        bytes[44..46].copy_from_slice(&(PARAMETER_BYTES as u16 + 1).to_be_bytes());
+        assert!(Manifest::parse(&bytes).is_none());
+        // Grants cannot reach into the parameter area.
+        let mut bytes = with_parameters(b"abc");
+        bytes[16..24].copy_from_slice(&((MAX_GRANTS + 1) as u64).to_be_bytes());
         assert!(Manifest::parse(&bytes).is_none());
     }
 }

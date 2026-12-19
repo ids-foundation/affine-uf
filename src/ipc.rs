@@ -211,6 +211,86 @@ impl<'a> MessageView<'a> {
     }
 }
 
+/// Byte length of a reply or receive descriptor (IPC-17).
+pub const RECORD_OUTPUT_BYTES: usize = 40;
+
+/// Output buffer and destination slots for a record that the kernel writes:
+/// the reply of `port_call_record` and the receive of
+/// `port_reply_recv_record`. Encoded as `u64 address; u64 capacity;
+/// u32 slot_count; u32 reserved; u32 slots[4]`, all big-endian.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecordOutput {
+    /// Address of the output buffer.
+    pub address: u64,
+    /// Byte capacity of the output buffer, at least one header.
+    pub capacity: u64,
+    /// Destination CSpace indices, one per transfer position.
+    pub slots: [u32; MESSAGE_TRANSFERS_MAX],
+    /// Number of leading `slots` entries in use.
+    pub slot_count: u32,
+}
+
+const _: () = assert!(16 + 4 + 4 + 4 * MESSAGE_TRANSFERS_MAX == RECORD_OUTPUT_BYTES);
+
+impl RecordOutput {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let bytes: &[u8; RECORD_OUTPUT_BYTES] =
+            bytes.get(..RECORD_OUTPUT_BYTES)?.try_into().ok()?;
+        let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        let output = Self {
+            address: u64::from_be_bytes(bytes[0..8].try_into().ok()?),
+            capacity: u64::from_be_bytes(bytes[8..16].try_into().ok()?),
+            slot_count: word(16),
+            slots: core::array::from_fn(|position| word(24 + position * 4)),
+        };
+        (word(20) == 0 && output.is_valid()).then_some(output)
+    }
+
+    pub fn encode(self, bytes: &mut [u8]) -> Option<()> {
+        if !self.is_valid() {
+            return None;
+        }
+        let bytes: &mut [u8; RECORD_OUTPUT_BYTES] =
+            bytes.get_mut(..RECORD_OUTPUT_BYTES)?.try_into().ok()?;
+        bytes[0..8].copy_from_slice(&self.address.to_be_bytes());
+        bytes[8..16].copy_from_slice(&self.capacity.to_be_bytes());
+        bytes[16..20].copy_from_slice(&self.slot_count.to_be_bytes());
+        bytes[20..24].fill(0);
+        for (position, slot) in self.slots.iter().enumerate() {
+            let start = 24 + position * 4;
+            bytes[start..start + 4].copy_from_slice(&slot.to_be_bytes());
+        }
+        Some(())
+    }
+
+    pub fn is_valid(self) -> bool {
+        self.capacity >= MESSAGE_HEADER_BYTES as u64
+            && usize::try_from(self.slot_count).is_ok_and(|count| count <= MESSAGE_TRANSFERS_MAX)
+    }
+
+    /// The destination slot of each transfer position, or none beyond
+    /// `slot_count`.
+    pub fn destinations(self) -> [Option<u32>; MESSAGE_TRANSFERS_MAX] {
+        core::array::from_fn(|position| {
+            (position < self.slot_count as usize).then_some(self.slots[position])
+        })
+    }
+
+    /// Whether a reply record of this header fits (IPC-18). A bare header
+    /// fits even without a descriptor.
+    pub fn fits(output: Option<Self>, header: MessageHeader) -> bool {
+        let Some(length) = header.encoded_len() else {
+            return false;
+        };
+        if length == MESSAGE_HEADER_BYTES {
+            return true;
+        }
+        output.is_some_and(|output| {
+            length as u64 <= output.capacity && header.transfer_count <= output.slot_count
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MessageRecord {
     bytes: [u8; MESSAGE_RECORD_MAX_BYTES],
@@ -291,10 +371,60 @@ impl Iterator for Transfers<'_> {
     }
 }
 
+/// What a record receive delivered, decoded from its R3 through R6
+/// results. A Port also delivers one-way register messages, Signals and
+/// faults to a record receive; only a record call fills the output record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecordDelivery {
+    /// A record call. The record occupies the first `length` bytes of the
+    /// output and `token` is its nonzero regular reply token.
+    Call { length: usize, token: u64 },
+    /// A one-way register message. It carries no reply authority.
+    Message { words: [u64; 2], badge: u64 },
+    /// A Signal bound to the Port.
+    Signal { badge: u64, bits: u64 },
+    /// A fault. `token` has `REPLY_TOKEN_BIT` set and `header` holds the
+    /// fault words that `PORT_RECV` documents.
+    Fault { token: u64, header: [u64; 3] },
+}
+
+impl RecordDelivery {
+    /// Decode the results of a record receive whose output record is
+    /// `output`. Returns `None` for results no kernel delivery produces.
+    pub fn decode(output: &[u8], [r3, r4, r5, r6]: [u64; 4]) -> Option<Self> {
+        use crate::{
+            fault::REPLY_TOKEN_BIT,
+            syscall::{PORT_MESSAGE, SIGNAL_LABEL},
+        };
+        match r6 {
+            PORT_MESSAGE => Some(Self::Message {
+                words: [r3, r4],
+                badge: r5,
+            }),
+            0 if r3 == SIGNAL_LABEL => Some(Self::Signal { badge: r4, bits: r5 }),
+            0 => None,
+            token if token & REPLY_TOKEN_BIT != 0 => Some(Self::Fault {
+                token,
+                header: [r3, r4, r5],
+            }),
+            token if [r3, r4, r5] == [0; 3] => {
+                let header = MessageHeader::decode(output)?;
+                let length = header.encoded_len()?;
+                MessageView::decode(output.get(..length)?)?;
+                Some(Self::Call { length, token })
+            }
+            _ => None,
+        }
+    }
+}
+
 #[cfg(feature = "userspace")]
 use crate::{
     status::StatusCode,
-    syscall::{PORT_CALL_RECORD, PORT_RECV_RECORD, PORT_REPLY},
+    syscall::{
+        PORT_CALL_RECORD, PORT_RECV_RECORD, PORT_REPLY_RECORD, PORT_REPLY_RECV_RECORD,
+        REPLY_SEND_RECORD,
+    },
 };
 #[cfg(feature = "userspace")]
 use core::marker::PhantomData;
@@ -334,43 +464,168 @@ impl ReplyToken {
 }
 
 #[cfg(feature = "userspace")]
+#[derive(Debug, Eq, PartialEq)]
 pub struct ReceivedRecord {
     pub length: usize,
     pub reply: ReplyToken,
 }
 
-/// Call a Port with an IPC-1 send record. The call returns after its reply.
+/// The result of a record receive (see `RecordDelivery`). Only `Call`
+/// fills the output record; the other kinds leave it as it was.
 #[cfg(feature = "userspace")]
-pub fn port_call_record(port: Handle, record: &[u8], deadline_ns: u64) -> Result<(), StatusCode> {
+#[derive(Debug, Eq, PartialEq)]
+pub enum Received {
+    /// A record call and its regular reply token.
+    Call(ReceivedRecord),
+    /// A one-way register message: two words and the sender's badge.
+    Message { words: [u64; 2], badge: u64 },
+    /// A Signal bound to the Port.
+    Signal { badge: u64, bits: u64 },
+    /// A fault, answered with `fault_reply` on `token`.
+    Fault { token: u64, header: [u64; 3] },
+}
+
+#[cfg(feature = "userspace")]
+impl Received {
+    /// The record call, or `INVALID_ARGUMENT` for any other delivery. A
+    /// caller that can receive faults must not discard them this way.
+    pub fn call(self) -> Result<ReceivedRecord, StatusCode> {
+        match self {
+            Self::Call(record) => Ok(record),
+            _ => Err(StatusCode::INVALID_ARGUMENT),
+        }
+    }
+}
+
+/// Output buffer and destination slots for a reply record.
+#[cfg(feature = "userspace")]
+pub struct ReplyBuffer<'a> {
+    pub output: &'a mut [u8],
+    /// Destination CSpace indices for the reply's transfers, in order.
+    pub slots: &'a [u32],
+}
+
+/// A delivered reply record. With a `ReplyBuffer`, the record occupies the
+/// first `length` bytes of its output and `handles` holds the installed
+/// capability of each transfer.
+#[cfg(feature = "userspace")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CallReply {
+    pub label: u64,
+    pub word_count: u32,
+    pub transfer_count: u32,
+    pub length: usize,
+    pub handles: [Option<Handle>; MESSAGE_TRANSFERS_MAX],
+}
+
+/// A failed record reply. `reply` returns the token when the kernel left
+/// the reply available (IPC-18).
+#[cfg(feature = "userspace")]
+#[derive(Debug, Eq, PartialEq)]
+pub struct ReplyError {
+    pub status: StatusCode,
+    pub reply: Option<ReplyToken>,
+}
+
+/// Whether a failed record reply consumed its token or Reply handle.
+#[cfg(feature = "userspace")]
+pub const fn reply_consumed(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::CALL_CANCELLED | StatusCode::BUFFER_TOO_SMALL | StatusCode::REPLY_CLOSED
+    )
+}
+
+#[cfg(feature = "userspace")]
+fn record_output(buffer: &ReplyBuffer<'_>) -> Result<[u8; RECORD_OUTPUT_BYTES], StatusCode> {
+    let slot_count = buffer.slots.len();
+    if slot_count > MESSAGE_TRANSFERS_MAX {
+        return Err(StatusCode::INVALID_ARGUMENT);
+    }
+    let mut slots = [0; MESSAGE_TRANSFERS_MAX];
+    slots[..slot_count].copy_from_slice(buffer.slots);
+    let mut bytes = [0; RECORD_OUTPUT_BYTES];
+    RecordOutput {
+        address: buffer.output.as_ptr().addr() as u64,
+        capacity: buffer.output.len() as u64,
+        slots,
+        slot_count: slot_count as u32,
+    }
+    .encode(&mut bytes)
+    .ok_or(StatusCode::INVALID_ARGUMENT)?;
+    Ok(bytes)
+}
+
+/// Call a Port with an IPC-1 send record and return its record reply. A
+/// `None` buffer accepts only a reply with no words and no transfers.
+#[cfg(feature = "userspace")]
+pub fn port_call_record(
+    port: Handle,
+    record: &[u8],
+    deadline_ns: u64,
+    reply: Option<ReplyBuffer<'_>>,
+) -> Result<CallReply, StatusCode> {
     if MessageView::decode_send(record).is_none() {
         return Err(StatusCode::INVALID_ARGUMENT);
     }
-    let result = super::syscall::call_registers(
+    let descriptor = reply.as_ref().map(record_output).transpose()?;
+    let [label, word_count, transfer_count, zero] = super::syscall::call_registers(
         PORT_CALL_RECORD,
         port.raw(),
         [
             record.as_ptr().addr() as u64,
             record.len() as u64,
             deadline_ns,
-            0,
+            descriptor.as_ref().map_or(0, |bytes| bytes.as_ptr().addr() as u64),
         ],
     )?;
-    if result == [0; 4] {
-        Ok(())
-    } else {
-        Err(StatusCode::INTERNAL_FAILURE)
+    let header = MessageHeader {
+        label,
+        word_count: u32::try_from(word_count).map_err(|_| StatusCode::INTERNAL_FAILURE)?,
+        transfer_count: u32::try_from(transfer_count).map_err(|_| StatusCode::INTERNAL_FAILURE)?,
+        badge: 0,
+        reserved: 0,
+    };
+    let length = header.encoded_len().ok_or(StatusCode::INTERNAL_FAILURE)?;
+    let mut handles = [None; MESSAGE_TRANSFERS_MAX];
+    match reply {
+        Some(buffer) => {
+            let view = buffer
+                .output
+                .get(..length)
+                .and_then(MessageView::decode)
+                .filter(|view| view.header() == header)
+                .ok_or(StatusCode::INTERNAL_FAILURE)?;
+            for (handle, transfer) in handles.iter_mut().zip(view.transfers()) {
+                *handle = Some(transfer.ok_or(StatusCode::INTERNAL_FAILURE)?.handle);
+            }
+        }
+        None if length != MESSAGE_HEADER_BYTES => return Err(StatusCode::INTERNAL_FAILURE),
+        None => {}
     }
+    if zero != 0 {
+        return Err(StatusCode::INTERNAL_FAILURE);
+    }
+    Ok(CallReply {
+        label,
+        word_count: header.word_count,
+        transfer_count: header.transfer_count,
+        length,
+        handles,
+    })
 }
 
-/// Receive an IPC-1 call record into caller storage and reserve the supplied
-/// destination slots for its capability transfers.
+/// Receive on a Port with a record receive. A record call is written to
+/// `output` and its transfers are installed in the supplied destination
+/// slots. One-way messages, Signals and faults arrive in registers and are
+/// returned as their own `Received` kinds (IPC-16).
 #[cfg(feature = "userspace")]
 pub fn port_receive_record(
     port: Handle,
     output: &mut [u8],
     slots: Option<&[u32; 4]>,
     deadline_ns: u64,
-) -> Result<ReceivedRecord, StatusCode> {
+) -> Result<Received, StatusCode> {
     let mut encoded_slots = [0; 16];
     if let Some(slots) = slots {
         for (position, slot) in slots.iter().enumerate() {
@@ -383,7 +638,7 @@ pub fn port_receive_record(
     } else {
         0
     };
-    let [_, _, _, raw_reply] = super::syscall::call_registers(
+    let registers = super::syscall::call_registers(
         PORT_RECV_RECORD,
         port.raw(),
         [
@@ -393,28 +648,169 @@ pub fn port_receive_record(
             deadline_ns,
         ],
     )?;
-    let header = MessageHeader::decode(output).ok_or(StatusCode::INTERNAL_FAILURE)?;
-    let length = header.encoded_len().ok_or(StatusCode::INTERNAL_FAILURE)?;
-    let record = output.get(..length).ok_or(StatusCode::INTERNAL_FAILURE)?;
-    MessageView::decode(record).ok_or(StatusCode::INTERNAL_FAILURE)?;
-    let reply = ReplyToken::from_raw(raw_reply).ok_or(StatusCode::INTERNAL_FAILURE)?;
-    Ok(ReceivedRecord { length, reply })
+    received(output, registers)
 }
 
-/// Reply to a record call with no scalar reply words.
 #[cfg(feature = "userspace")]
-pub fn port_reply(reply: ReplyToken) -> Result<(), StatusCode> {
-    let result = super::syscall::call_registers(PORT_REPLY, reply.raw(), [0; 4])?;
-    if result == [0; 4] {
-        Ok(())
-    } else {
-        Err(StatusCode::INTERNAL_FAILURE)
+fn received(output: &[u8], registers: [u64; 4]) -> Result<Received, StatusCode> {
+    Ok(
+        match RecordDelivery::decode(output, registers).ok_or(StatusCode::INTERNAL_FAILURE)? {
+            RecordDelivery::Call { length, token } => Received::Call(ReceivedRecord {
+                length,
+                reply: ReplyToken::from_raw(token).ok_or(StatusCode::INTERNAL_FAILURE)?,
+            }),
+            RecordDelivery::Message { words, badge } => Received::Message { words, badge },
+            RecordDelivery::Signal { badge, bits } => Received::Signal { badge, bits },
+            RecordDelivery::Fault { token, header } => Received::Fault { token, header },
+        },
+    )
+}
+
+#[cfg(feature = "userspace")]
+fn reply_result(reply: ReplyToken, result: Result<[u64; 4], StatusCode>) -> Result<(), ReplyError> {
+    match result {
+        Ok([0, 0, 0, 0]) => Ok(()),
+        Ok(_) => Err(ReplyError {
+            status: StatusCode::INTERNAL_FAILURE,
+            reply: None,
+        }),
+        Err(status) => Err(ReplyError {
+            status,
+            reply: (!reply_consumed(status)).then_some(reply),
+        }),
+    }
+}
+
+/// Reply to a record call with an IPC-1 record. COPY transfers only.
+#[cfg(feature = "userspace")]
+pub fn port_reply_record(reply: ReplyToken, record: &[u8]) -> Result<(), ReplyError> {
+    let result = super::syscall::call_registers(
+        PORT_REPLY_RECORD,
+        reply.raw(),
+        [record.as_ptr().addr() as u64, record.len() as u64, 0, 0],
+    );
+    reply_result(reply, result)
+}
+
+/// Reply to a record call through a detached Reply handle. Success,
+/// CALL_CANCELLED and BUFFER_TOO_SMALL consume the handle.
+#[cfg(feature = "userspace")]
+pub fn reply_send_record(reply: Handle, record: &[u8]) -> Result<(), StatusCode> {
+    match super::syscall::call_registers(
+        REPLY_SEND_RECORD,
+        reply.raw(),
+        [record.as_ptr().addr() as u64, record.len() as u64, 0, 0],
+    )? {
+        [0, 0, 0, 0] => Ok(()),
+        _ => Err(StatusCode::INTERNAL_FAILURE),
+    }
+}
+
+/// Reply to a record call, then receive the next record on the same Port
+/// without a deadline. `receive.slots` are the destination indices of the
+/// received transfers.
+#[cfg(feature = "userspace")]
+pub fn port_reply_receive_record(
+    reply: ReplyToken,
+    record: &[u8],
+    port: Handle,
+    receive: ReplyBuffer<'_>,
+) -> Result<Received, ReplyError> {
+    let descriptor = record_output(&receive).map_err(|status| ReplyError {
+        status,
+        reply: None,
+    })?;
+    let result = super::syscall::call_registers(
+        PORT_REPLY_RECV_RECORD,
+        reply.raw(),
+        [
+            record.as_ptr().addr() as u64,
+            record.len() as u64,
+            port.raw(),
+            descriptor.as_ptr().addr() as u64,
+        ],
+    );
+    match result {
+        Ok(registers) => received(receive.output, registers).map_err(|status| ReplyError {
+            status,
+            reply: None,
+        }),
+        Err(status) => Err(ReplyError {
+            status,
+            reply: (!reply_consumed(status)).then_some(reply),
+        }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn call_record() -> [u8; MESSAGE_HEADER_BYTES + 8] {
+        let mut bytes = [0; MESSAGE_HEADER_BYTES + 8];
+        MessageHeader {
+            label: 7,
+            word_count: 1,
+            transfer_count: 0,
+            badge: 3,
+            reserved: 0,
+        }
+        .encode(&mut bytes)
+        .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn a_record_receive_distinguishes_a_one_way_message() {
+        use crate::syscall::PORT_MESSAGE;
+        // The output keeps an earlier record: a message must not read it.
+        let output = call_record();
+        assert_eq!(
+            RecordDelivery::decode(&output, [1, 2, 9, PORT_MESSAGE]),
+            Some(RecordDelivery::Message {
+                words: [1, 2],
+                badge: 9
+            })
+        );
+        assert_eq!(
+            RecordDelivery::decode(&output, [0, 0, 0, 0x40]),
+            Some(RecordDelivery::Call {
+                length: MESSAGE_HEADER_BYTES + 8,
+                token: 0x40
+            })
+        );
+    }
+
+    #[test]
+    fn a_record_receive_distinguishes_signals_and_faults() {
+        use crate::{fault::REPLY_TOKEN_BIT, syscall::SIGNAL_LABEL};
+        let empty = [0; MESSAGE_HEADER_BYTES];
+        assert_eq!(
+            RecordDelivery::decode(&empty, [SIGNAL_LABEL, 5, 6, 0]),
+            Some(RecordDelivery::Signal { badge: 5, bits: 6 })
+        );
+        let token = REPLY_TOKEN_BIT | 0x80;
+        assert_eq!(
+            RecordDelivery::decode(&empty, [1, 2, 3, token]),
+            Some(RecordDelivery::Fault {
+                token,
+                header: [1, 2, 3]
+            })
+        );
+    }
+
+    #[test]
+    fn a_record_receive_rejects_results_no_delivery_produces() {
+        let output = call_record();
+        // R6 zero without SIGNAL_LABEL, and a call with nonzero words.
+        assert_eq!(RecordDelivery::decode(&output, [1, 0, 0, 0]), None);
+        assert_eq!(RecordDelivery::decode(&output, [1, 0, 0, 0x40]), None);
+        // A call whose output does not hold a valid record.
+        assert_eq!(
+            RecordDelivery::decode(&output[..MESSAGE_HEADER_BYTES], [0, 0, 0, 0x40]),
+            None
+        );
+    }
 
     #[test]
     fn decodes_big_endian_words_and_copy_capabilities() {
@@ -490,6 +886,57 @@ mod tests {
         assert_eq!(CapabilityTransfer::decode(&transfer_bytes), Some(transfer));
         transfer_bytes[12..16].copy_from_slice(&7_u32.to_be_bytes());
         assert!(CapabilityTransfer::decode(&transfer_bytes).is_none());
+    }
+
+    #[test]
+    fn record_outputs_round_trip_and_reject_bad_fields() {
+        let output = RecordOutput {
+            address: 0x0102_0304_0506_0708,
+            capacity: MESSAGE_RECORD_MAX_BYTES as u64,
+            slots: [9, 8, 7, 6],
+            slot_count: 2,
+        };
+        let mut bytes = [0xff; RECORD_OUTPUT_BYTES];
+        output.encode(&mut bytes).unwrap();
+        assert_eq!(&bytes[16..24], &[0, 0, 0, 2, 0, 0, 0, 0]);
+        assert_eq!(&bytes[24..28], &9_u32.to_be_bytes());
+        assert_eq!(RecordOutput::decode(&bytes), Some(output));
+        assert_eq!(output.destinations(), [Some(9), Some(8), None, None]);
+
+        let mut reserved = bytes;
+        reserved[23] = 1;
+        assert!(RecordOutput::decode(&reserved).is_none());
+        let mut count = bytes;
+        count[19] = 5;
+        assert!(RecordOutput::decode(&count).is_none());
+        let small = RecordOutput {
+            capacity: MESSAGE_HEADER_BYTES as u64 - 1,
+            ..output
+        };
+        assert!(small.encode(&mut bytes).is_none());
+        assert!(RecordOutput::decode(&bytes[..RECORD_OUTPUT_BYTES - 1]).is_none());
+    }
+
+    #[test]
+    fn replies_fit_by_length_and_transfer_count() {
+        let header = |word_count, transfer_count| MessageHeader {
+            label: 3,
+            word_count,
+            transfer_count,
+            badge: 0,
+            reserved: 0,
+        };
+        let output = RecordOutput {
+            address: 0x1000,
+            capacity: (MESSAGE_HEADER_BYTES + 8 + MESSAGE_TRANSFER_BYTES) as u64,
+            slots: [1, 2, 0, 0],
+            slot_count: 1,
+        };
+        assert!(RecordOutput::fits(None, header(0, 0)));
+        assert!(!RecordOutput::fits(None, header(1, 0)));
+        assert!(RecordOutput::fits(Some(output), header(1, 1)));
+        assert!(!RecordOutput::fits(Some(output), header(2, 1)));
+        assert!(!RecordOutput::fits(Some(output), header(0, 2)));
     }
 
     #[test]
