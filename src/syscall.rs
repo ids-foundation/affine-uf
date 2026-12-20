@@ -116,7 +116,8 @@ pub const TIME_NOW: u64 = 0x1c2;
 /// R2 names the new Thread, R3 its executable Space, R4 the private CSpace
 /// to transfer to it, R5 its Budget, and R6 an InitialRegisters pointer.
 /// Version 2 adds a lend-slot bitmap in bits 8–15 of the priority word.
-/// The caller must hold MANAGE on all four capabilities.
+/// The caller must hold MANAGE on all four capabilities. Once started, the
+/// Thread is owned by its capability: closing it kills the Thread (THR-5).
 pub const THREAD_CONFIG: u64 = 0xc0;
 /// Queue the configured Thread named in R2. R3 through R6 are zero.
 pub const THREAD_START: u64 = 0xc1;
@@ -131,7 +132,9 @@ pub const THREAD_KILL: u64 = 0xc4;
 pub const THREAD_REGS: u64 = 0xc5;
 /// Set the Thread's priority to the value in R3, within its Budget ceiling.
 pub const THREAD_SET_PRIORITY: u64 = 0xc8;
-/// Cancel the Port wait generation in R3. R2 requires MANAGE. R4–R6 are zero.
+/// Cancel the wait generation in R3: a Port operation, SIGNAL_WAIT or
+/// FUTEX_WAIT, which returns CANCELLED. R2 requires MANAGE. R4–R6 are zero.
+/// A stale generation or a Thread with no wait returns NOT_QUIESCENT.
 pub const THREAD_CANCEL_WAIT: u64 = 0xc9;
 
 /// End the current turn and requeue the calling Thread at its priority.
@@ -144,13 +147,22 @@ pub const THREAD_EXIT: u64 = 0xcb;
 /// priority ceiling. The Budget takes the parent's CPU. Its ceiling, quota
 /// and share of the CPU are bounded by what the parent has left (BUD-1).
 pub const BUDGET_CONFIG: u64 = 0xcc;
-/// R2 names a Thread with QUERY. Return the active Port wait generation
-/// in R3, or zero when there is no published Port wait. R3–R6 are zero on entry.
+/// R2 names a Thread with QUERY. Return the generation of its active Port,
+/// Signal or futex wait in R3, or zero when there is no published wait.
+/// R3–R6 are zero on entry.
 pub const THREAD_WAIT_INFO: u64 = 0xcd;
 
+/// The deadline value that never expires (TIME-1). Every other deadline is
+/// absolute monotonic nanoseconds. A deadline at or before the current time,
+/// zero included, means do not wait: work that needs no wait completes, and
+/// work that would wait returns TIMED_OUT without sending, queueing or
+/// receiving anything. A call always waits for its reply, so an expired
+/// call returns TIMED_OUT before delivery.
+pub const NO_DEADLINE: u64 = u64::MAX;
+
 /// R2 names a Port with WRITE. R3–R4 are message words, R5 is zero,
-/// and R6 is the rendezvous deadline. Buffered sends return on admission
-/// and return QUEUE_FULL when the buffer has reached its capacity.
+/// and R6 is the deadline (NO_DEADLINE for none). Buffered sends return on
+/// admission and return QUEUE_FULL when the buffer has reached its capacity.
 pub const PORT_SEND: u64 = 0x100;
 /// PORT_RECV reports this marker in R6 for a one-way message. It carries
 /// no reply authority. R3–R4 hold the message words and R5 holds the badge.
@@ -158,7 +170,8 @@ pub const PORT_MESSAGE: u64 = crate::fault::REPLY_TOKEN_BIT;
 /// Maximum capacity supplied in R6 when creating a Port with OBJ_CREATE.
 pub const PORT_CAPACITY_MAX: usize = 64;
 
-/// R2 names a Port with READ. R3 through R5 must be zero. R6 is the deadline. Return three
+/// R2 names a Port with READ. R3 through R5 must be zero. R6 is the deadline
+/// (NO_DEADLINE for none). Return three
 /// request words in R3 through R5 and a nonzero reply token in R6.
 /// A Signal returns SIGNAL_LABEL, badge, bits and zero in R3 through R6.
 /// A one-way send returns PORT_MESSAGE. A fault returns a different token
@@ -167,8 +180,8 @@ pub const PORT_CAPACITY_MAX: usize = 64;
 /// from the least significant bit. R4–R5 contain incarnation and generation.
 pub const PORT_RECV: u64 = 0x101;
 /// R2 names a Port with WRITE. R3 through R5 contain the request words.
-/// R6 is the absolute monotonic deadline in nanoseconds. Zero and u64::MAX
-/// mean infinite for both register Port operations. Return the reply in R3–R5.
+/// R6 is the deadline for delivery and reply: absolute monotonic nanoseconds,
+/// or NO_DEADLINE for none. Return the reply in R3–R5.
 pub const PORT_CALL: u64 = 0x102;
 /// R2 is the reply token. R3 through R5 contain the reply words.
 /// R6 must be zero.
@@ -189,14 +202,15 @@ pub const REPLY_SEND: u64 = 0x108;
 /// waits indefinitely and returns the ordinary PORT_RECV register results.
 pub const PORT_REPLY_RECV: u64 = 0x109;
 /// R2 names a Port with WRITE. R3 is a pointer to an IPC-1 message record,
-/// R4 its exact byte length, R5 the absolute monotonic reply deadline, and
+/// R4 its exact byte length, R5 the deadline (NO_DEADLINE for none), and
 /// R6 the address of a `RecordOutput` reply descriptor or zero. COPY
 /// transfers are retained until a receiver commits delivery. Return the
 /// reply label in R3, its word count in R4 and its transfer count in R5.
 pub const PORT_CALL_RECORD: u64 = 0x10a;
 /// R2 names a Port with READ. R3 is the output-record address, R4 its byte
 /// capacity, R5 points to four big-endian u32 destination CSpace indices (or
-/// is zero when no transfers can be accepted), and R6 is the receive deadline.
+/// is zero when no transfers can be accepted), and R6 is the receive deadline
+/// (NO_DEADLINE for none).
 pub const PORT_RECV_RECORD: u64 = 0x10b;
 /// R2 is a regular reply token of a record call. R3 is a pointer to the
 /// IPC-1 reply record and R4 its exact byte length. R5–R6 are zero.
@@ -215,8 +229,8 @@ pub const SIGNAL_LABEL: u64 = u64::MAX;
 /// R2 names a Signal with WRITE. OR the bits in R3 into its pending word.
 /// R4 through R6 are zero.
 pub const SIGNAL_RAISE: u64 = 0x140;
-/// R2 names an unbound Signal with READ. R3 is an absolute monotonic
-/// deadline with the same encoding as PORT_RECV. R4–R6 are zero. Returns
+/// R2 names an unbound Signal with READ. R3 is the receive deadline with
+/// the same encoding as PORT_RECV (NO_DEADLINE for none). R4–R6 are zero. Returns
 /// and clears the pending bits in R3, or waits for a raise.
 pub const SIGNAL_WAIT: u64 = 0x141;
 /// R2 names a Signal with WRITE. Clear the bits selected by R3.
@@ -281,10 +295,6 @@ pub const FUTEX_WAKE_MAX: u64 = 64;
 pub const DEVICE_CSS_INFO: u64 = 0x180;
 /// Bind a Device (MANAGE) to a Port (READ) in R3 with badge R4.
 pub const DEVICE_BIND: u64 = 0x181;
-/// Submit a logical operation on a Device (WRITE). R3 is the operation,
-/// R4 the optional buffer address, R5 its byte count, and R6 is zero.
-/// This selector uses the original 500 ms timeout. R3 returns a ticket.
-pub const DEVICE_SUBMIT: u64 = 0x182;
 /// Consume the completed result of a Device (READ) ticket in R3.
 pub const TRANSFER_QUERY: u64 = 0x183;
 /// Request cancellation for a Device (WRITE) ticket in R3.
@@ -307,9 +317,11 @@ pub const DEVICE_DERIVE_EXTENT: u64 = 0x189;
 pub const DEVICE_LISTEN: u64 = 0x18A;
 /// Consume coalesced unsolicited CSS unit status from a listening Device.
 pub const DEVICE_EVENTS: u64 = 0x18B;
-/// Submit with the same operation, address and count as DEVICE_SUBMIT.
-/// R6 supplies a nonzero relative transfer timeout in nanoseconds.
-/// R3 returns a ticket.
+/// Submit a logical operation on a Device (WRITE). R3 is the operation,
+/// R4 the optional buffer address and R5 its byte count. R6 supplies a
+/// nonzero relative transfer timeout in nanoseconds. R3 returns a ticket.
+/// Selector 0x182, a submit with a fixed timeout, is retired and returns
+/// UNSUPPORTED.
 pub const DEVICE_SUBMIT_TIMED: u64 = 0x18C;
 /// R2 names a Device with QUERY and R3–R6 are zero. Return the
 /// guest-visible interface and submission modes as `device::DeviceInfo`.

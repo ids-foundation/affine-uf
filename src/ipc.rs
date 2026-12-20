@@ -558,6 +558,7 @@ fn record_output(buffer: &ReplyBuffer<'_>) -> Result<[u8; RECORD_OUTPUT_BYTES], 
 
 /// Call a Port with an IPC-1 send record and return its record reply. A
 /// `None` buffer accepts only a reply with no words and no transfers.
+/// `deadline_ns` covers delivery and reply; `NO_DEADLINE` waits without one.
 #[cfg(feature = "userspace")]
 pub fn port_call_record(
     port: Handle,
@@ -618,7 +619,8 @@ pub fn port_call_record(
 /// Receive on a Port with a record receive. A record call is written to
 /// `output` and its transfers are installed in the supplied destination
 /// slots. One-way messages, Signals and faults arrive in registers and are
-/// returned as their own `Received` kinds (IPC-16).
+/// returned as their own `Received` kinds (IPC-16). `deadline_ns` follows
+/// TIME-1: `NO_DEADLINE` waits without one, and zero polls.
 #[cfg(feature = "userspace")]
 pub fn port_receive_record(
     port: Handle,

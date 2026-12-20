@@ -33,6 +33,7 @@ impl Read {
     }
 
     /// Read a record into the session buffer. The next read can overwrite it.
+    /// `deadline` is the Port call deadline; `NO_DEADLINE` waits without one.
     pub fn call(self, port: Handle, deadline: u64) -> Result<u16, StatusCode> {
         self.request(
             port,

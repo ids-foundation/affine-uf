@@ -61,6 +61,50 @@ impl StatusCode {
     pub const fn is_known(self) -> bool {
         self.0 <= Self::UNINITIALIZED.0
     }
+
+    /// The status name the architecture guide uses, such as `busy`, or
+    /// `None` for an unknown value.
+    pub const fn name(self) -> Option<&'static str> {
+        Some(match self {
+            Self::OK => "ok",
+            Self::INVALID_ARGUMENT => "invalid_argument",
+            Self::INVALID_HANDLE => "invalid_handle",
+            Self::WRONG_TYPE => "wrong_type",
+            Self::MISSING_RIGHT => "missing_right",
+            Self::OUT_OF_POOL => "out_of_pool",
+            Self::OUT_OF_FRAMES => "out_of_frames",
+            Self::ADDRESS_CONFLICT => "address_conflict",
+            Self::INVALID_ADDRESS => "invalid_address",
+            Self::WOULD_BLOCK => "would_block",
+            Self::TIMED_OUT => "timed_out",
+            Self::CANCELLED => "cancelled",
+            Self::PEER_CLOSED => "peer_closed",
+            Self::SERVER_GONE => "server_gone",
+            Self::QUEUE_FULL => "queue_full",
+            Self::FAULT => "fault",
+            Self::DEVICE_ERROR => "device_error",
+            Self::UNKNOWN_OUTCOME => "unknown_outcome",
+            Self::NOT_QUIESCENT => "not_quiescent",
+            Self::UNSUPPORTED => "unsupported",
+            Self::BUSY => "busy",
+            Self::REPLY_TIMEOUT => "reply_timeout",
+            Self::CALL_CANCELLED => "call_cancelled",
+            Self::REPLY_CLOSED => "reply_closed",
+            Self::FAULT_CLOSED => "fault_closed",
+            Self::CAP_REVOKED => "cap_revoked",
+            Self::REARMED => "rearmed",
+            Self::VALUE_CHANGED => "value_changed",
+            Self::ABORTED => "aborted",
+            Self::HANDLER_UNAVAILABLE => "handler_unavailable",
+            Self::BUFFER_TOO_SMALL => "buffer_too_small",
+            Self::LIMIT_EXCEEDED => "limit_exceeded",
+            Self::INTERNAL_FAILURE => "internal_failure",
+            Self::NO_WINDOW_SLOT => "no_window_slot",
+            Self::OUT_OF_POOL_RESERVE => "out_of_pool_reserve",
+            Self::UNINITIALIZED => "uninitialized",
+            _ => return None,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -74,6 +118,19 @@ mod tests {
         assert_eq!(status.raw(), 0x8000_0001);
         assert!(!status.is_known());
         assert!(!status.is_success());
+    }
+
+    #[test]
+    fn every_known_code_has_one_name() {
+        const KNOWN: usize = StatusCode::UNINITIALIZED.raw() as usize + 1;
+        let names: [&str; KNOWN] = core::array::from_fn(|raw| {
+            StatusCode::from_raw(raw as u32).name().expect("known code without a name")
+        });
+        for (index, name) in names.iter().enumerate() {
+            assert!(!names[..index].contains(name), "{name} names two codes");
+        }
+        assert_eq!(StatusCode::BUSY.name(), Some("busy"));
+        assert_eq!(StatusCode::from_raw(StatusCode::UNINITIALIZED.raw() + 1).name(), None);
     }
 
     #[test]

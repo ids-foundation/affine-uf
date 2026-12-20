@@ -94,6 +94,7 @@ pub fn wait_completion(port: Handle, badge: u64, wait_until_ns: u64) -> Result<(
 }
 
 /// Receive completion and attention bits from an exclusively bound CSS Port.
+/// `wait_until_ns` is a Port deadline; `NO_DEADLINE` waits without one.
 pub fn wait_signal(port: Handle, badge: u64, wait_until_ns: u64) -> Result<u64, StatusCode> {
     let signal = syscall::call_registers(PORT_RECV, port.raw(), [0, 0, 0, wait_until_ns])?;
     match signal {
