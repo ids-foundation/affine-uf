@@ -961,3 +961,19 @@ mod tests {
         assert!(MessageHeader::decode(&bytes).is_none());
     }
 }
+
+/// Raise `SIGNAL_NO_SENDERS_BIT` on the bound `signal` whenever `port` has
+/// no send capability left (SIG-7). The Signal needs MANAGE, the Port READ.
+#[cfg(feature = "userspace")]
+pub fn attach_no_senders(
+    signal: crate::object::Handle,
+    port: crate::object::Handle,
+) -> Result<(), StatusCode> {
+    crate::syscall::call(crate::syscall::SIGNAL_SOURCE, signal, [port.raw(), 0, 0, 0]).map(|_| ())
+}
+
+/// Detach the source of a bound Signal, of either kind.
+#[cfg(feature = "userspace")]
+pub fn detach_source(signal: crate::object::Handle) -> Result<(), StatusCode> {
+    crate::syscall::call(crate::syscall::SIGNAL_SOURCE, signal, [0; 4]).map(|_| ())
+}

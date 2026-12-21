@@ -3,7 +3,9 @@
 
 /// Version of the nucleus syscall interface. This is independent of ZXFL's
 /// loader handoff version.
-pub const INTERFACE_VERSION: u64 = 1;
+/// Version 2 changed the rights required by `thread_config`,
+/// `thread_config_task` and `task_create` (ABI-5).
+pub const INTERFACE_VERSION: u64 = 2;
 
 bitflags::bitflags! {
     /// Execution policy and checks available from MACHINE_INFO.
@@ -176,5 +178,28 @@ impl CpuTopology {
             ])
         });
         [flags, placement, 0]
+    }
+}
+
+/// Stop the IPL with `code` (FLT-9). Returns only the refusal status.
+#[cfg(feature = "userspace")]
+pub fn stop(machine: crate::object::Handle, code: u32) -> crate::status::StatusCode {
+    match crate::syscall::call(crate::syscall::MACHINE_STOP, machine, [u64::from(code), 0, 0, 0]) {
+        Ok(_) => crate::status::StatusCode::INTERNAL_FAILURE,
+        Err(status) => status,
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use crate::crash::{DISABLED_WAIT, MACHINE_STOP, PEER_STOP_FAILED, machine_stop_address};
+
+    #[test]
+    fn stop_addresses_are_above_every_terminal_address() {
+        let highest_peer = PEER_STOP_FAILED + 2 * u64::from(u16::MAX);
+        assert!(machine_stop_address(0) > highest_peer);
+        assert!(machine_stop_address(0) > DISABLED_WAIT);
+        assert_eq!(machine_stop_address(0x1234), MACHINE_STOP + 0x1234);
+        assert_eq!(machine_stop_address(u32::MAX), 0x1_FFFF_FFFF);
     }
 }

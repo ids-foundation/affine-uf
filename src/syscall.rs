@@ -58,9 +58,20 @@ pub const REGION_LOAD: u64 = 0x47;
 /// consume the upper handle. R4 through R6 are zero.
 pub const REGION_MERGE: u64 = 0x48;
 
-/// Map one base page. R2 is the Space, R3 the virtual address, R4 the
-/// Region, R5 the byte offset in the Region, and R6 the mapping rights.
+/// Map Region pages. R2 is the Space with MANAGE, R3 the virtual address,
+/// R4 the Region, R5 the byte offset in the Region. R6 bits 0–31 are the
+/// mapping rights and bits 32–63 the page count ([`space_map_rights`]).
+/// A zero count maps one base page. A nonzero count maps that many
+/// consecutive pages all or nothing: a failure removes every mapping the
+/// call made before it returns the failing page's status (MEM-5).
 pub const SPACE_MAP: u64 = 0x80;
+/// Bit position of the page count in R6 of SPACE_MAP.
+pub const SPACE_MAP_PAGES_SHIFT: u32 = 32;
+
+/// R6 of SPACE_MAP: mapping rights and page count (zero for one page).
+pub const fn space_map_rights(rights: crate::object::Rights, pages: u32) -> u64 {
+    ((pages as u64) << SPACE_MAP_PAGES_SHIFT) | rights.bits() as u64
+}
 /// R2 names a Space with MANAGE. R3 is the base address, and R5–R6 are zero.
 /// With R4 zero, remove a single Region mapping at R3. With R4 nonzero,
 /// remove Region mappings in the R4-byte range and return their count in R3.
@@ -116,7 +127,8 @@ pub const TIME_NOW: u64 = 0x1c2;
 /// R2 names the new Thread, R3 its executable Space, R4 the private CSpace
 /// to transfer to it, R5 its Budget, and R6 an InitialRegisters pointer.
 /// Version 2 adds a lend-slot bitmap in bits 8–15 of the priority word.
-/// The caller must hold MANAGE on all four capabilities. Once started, the
+/// The Space requires ATTACH and the Thread, CSpace and Budget require
+/// MANAGE. A CSpace bound to a Task returns busy. Once started, the
 /// Thread is owned by its capability: closing it kills the Thread (THR-5).
 pub const THREAD_CONFIG: u64 = 0xc0;
 /// Queue the configured Thread named in R2. R3 through R6 are zero.
@@ -246,12 +258,16 @@ pub const SIGNAL_BIND: u64 = 0x143;
 pub const SIGNAL_ARM: u64 = 0x144;
 /// The bit ORed into a Signal's pending word on timer expiration.
 pub const SIGNAL_TIMER_BIT: u64 = 1;
-/// Attach a Pool threshold to a bound Signal. R2 requires MANAGE, R3
-/// names the Pool with QUERY, R4 is the threshold in bytes. R5–R6 are
-/// zero. Use zero in R3–R4 to detach the source.
+/// Attach a source to a bound Signal. R2 requires MANAGE. R3 names a Pool
+/// with QUERY and R4 the threshold in bytes (SIG-6), or R3 names a Port
+/// with READ and R4 is zero for its no-senders condition (SIG-7). R5–R6
+/// are zero. Use zero in R3–R4 to detach the source. One source at a time.
 pub const SIGNAL_SOURCE: u64 = 0x145;
 /// The bit raised when the uncommitted Pool quota reaches its threshold.
 pub const SIGNAL_POOL_BIT: u64 = 1 << 1;
+/// The bit raised when a Port's count of send capabilities (WRITE without
+/// READ) falls to zero, and on attach when it is already zero (SIG-7).
+pub const SIGNAL_NO_SENDERS_BIT: u64 = 1 << 2;
 
 /// R2 names a Thread with MANAGE. R3 names a Port with WRITE, R4 sets
 /// the fault action ceiling, and R5–R6 are zero. Zero in R3–R4 unbinds.
@@ -344,12 +360,19 @@ pub const CPU_SUMMARY: u64 = 0x1c3;
 /// core group and SMT index in ascending byte positions when STSI supplied
 /// placement. Bit positions are counted from the least significant bit.
 pub const CPU_TOPOLOGY: u64 = 0x1c4;
+/// R2 names the Machine capability with MANAGE, R3 the stop code (at most
+/// u32::MAX), R4–R6 zero. Never returns on success (FLT-9).
+pub const MACHINE_STOP: u64 = 0x1c5;
 
-/// R2 names the funding Pool. R3 is the managed Space, R4 the CSpace to
-/// transfer, R5 the destination slot and R6 the Task rights.
+/// R2 names the funding Pool with MANAGE. R3 is the Space with ATTACH, R4
+/// the CSpace with MANAGE, R5 the destination slot. R6 bits 0–31 are the
+/// Task rights and bit 32 is [`TASK_KEEP_CSPACE`]. Without that flag the
+/// CSpace handle is consumed, with it the handle stays live (TASK-4).
 pub const TASK_CREATE: u64 = 0xd0;
-/// R2 names a Thread to admit, R3 the Task, R4 the Budget, and R5 the
-/// InitialRegisters pointer. R6 is zero. All three handles require MANAGE.
+/// R6 flag of TASK_CREATE: keep the CSpace handle and bind the CSpace.
+pub const TASK_KEEP_CSPACE: u64 = 1 << 32;
+/// R2 names a Thread to admit (MANAGE), R3 the Task (ADMIT), R4 the Budget
+/// (MANAGE), and R5 the InitialRegisters pointer. R6 is zero.
 pub const THREAD_CONFIG_TASK: u64 = 0xd1;
 /// R2 names a Task with MANAGE. Begin closing it and return on admission.
 pub const TASK_CLOSE: u64 = 0xd2;
@@ -411,5 +434,33 @@ pub fn exit(value: u64) -> ! {
             in("r6") 0_u64,
             options(noreturn, nostack),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object::Rights;
+
+    #[test]
+    fn space_map_count_occupies_the_high_word() {
+        assert_eq!(space_map_rights(Rights::READ, 0), 1);
+        assert_eq!(
+            space_map_rights(Rights::READ | Rights::WRITE, 3),
+            (3 << 32) | 3
+        );
+        assert_eq!(space_map_rights(Rights::READ, u32::MAX) >> 32, u64::from(u32::MAX));
+    }
+
+    #[test]
+    fn task_keep_flag_is_outside_the_rights_word() {
+        assert_eq!(TASK_KEEP_CSPACE >> 32, 1);
+        assert_eq!(TASK_KEEP_CSPACE as u32, 0);
+    }
+
+    #[test]
+    fn signal_source_bits_are_distinct() {
+        assert_eq!(SIGNAL_TIMER_BIT & SIGNAL_POOL_BIT, 0);
+        assert_eq!((SIGNAL_TIMER_BIT | SIGNAL_POOL_BIT) & SIGNAL_NO_SENDERS_BIT, 0);
     }
 }

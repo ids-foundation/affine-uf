@@ -21,6 +21,12 @@ bitflags::bitflags! {
         /// On Device capabilities the same type-specific bit authorizes
         /// operations that change data stored on the device's medium.
         const MEDIUM_WRITE = 1 << 8;
+        /// On Task capabilities the same type-specific bit admits member
+        /// Threads with `thread_config_task` (TASK-1).
+        const ADMIT = 1 << 8;
+        /// On Space capabilities the same type-specific bit binds execution
+        /// to the Space: `thread_config` and `task_create` (MEM-16).
+        const ATTACH = 1 << 8;
     }
 }
 
@@ -38,6 +44,8 @@ pub enum ObjectType {
     Device = 9,
     Task = 10,
     DeviceInventory = 11,
+    /// Authority to stop the IPL with `machine_stop` (FLT-9).
+    Machine = 12,
 }
 
 impl ObjectType {
@@ -54,6 +62,7 @@ impl ObjectType {
             9 => Some(Self::Device),
             10 => Some(Self::Task),
             11 => Some(Self::DeviceInventory),
+            12 => Some(Self::Machine),
             _ => None,
         }
     }

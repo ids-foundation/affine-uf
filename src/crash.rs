@@ -12,6 +12,14 @@ pub const FLAGS_OFFSET: usize = 13;
 pub const TEXT_OFFSET: usize = 128;
 pub const DISABLED_WAIT: u64 = 0xAE_0000;
 pub const PEER_STOP_FAILED: u64 = 0xAF_0000;
+/// A requested stop (`machine_stop`) loads a disabled-wait PSW whose
+/// address is this base plus the 32-bit stop code. No crash record is saved.
+pub const MACHINE_STOP: u64 = 1 << 32;
+
+/// Disabled-wait PSW address for a requested stop with `code`.
+pub const fn machine_stop_address(code: u32) -> u64 {
+    MACHINE_STOP + code as u64
+}
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
