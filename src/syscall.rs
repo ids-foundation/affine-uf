@@ -30,8 +30,24 @@ pub const CAP_DROP: u64 = 0x06;
 /// R2 names a capability with REVOKE. R3 through R6 are zero. Retire the
 /// descendants and drain their live uses before returning.
 pub const CAP_REVOKE: u64 = 0x07;
-/// R2 names the CSpace and R3 is the new slot count.
+/// R2 names the CSpace with MANAGE, or is `ACTIVE_CSPACE` for the caller's
+/// own CSpace, which needs no capability but requires that the CSpace was
+/// created with `CSPACE_OCCUPANT_GROWTH` (OBJ-5a). R3 is the new slot count.
 pub const CSPACE_GROW: u64 = 0x08;
+/// Handle zero is never live. `CSPACE_GROW` and the CSpace operands of
+/// `CAP_MOVE` take it to mean the caller's active CSpace.
+pub const ACTIVE_CSPACE: Handle = Handle::from_raw(0);
+/// A flag in R3 of `OBJ_CREATE` with the CSpace type, beside the object type
+/// in the low 32 bits: Threads that run in the new CSpace may grow it up to
+/// its maximum with `CSPACE_GROW` on `ACTIVE_CSPACE` (OBJ-5a). It is zero
+/// for every other type.
+pub const CSPACE_OCCUPANT_GROWTH: u64 = 1 << 32;
+
+/// Grow the caller's active CSpace to `count` slots (OBJ-5a).
+#[cfg(feature = "userspace")]
+pub fn cspace_grow_active(count: u32) -> Result<(), StatusCode> {
+    call(CSPACE_GROW, ACTIVE_CSPACE, [u64::from(count), 0, 0, 0]).map(|_| ())
+}
 
 /// R2 names the parent Pool. R3 is the quota in bytes, R4 the destination
 /// slot, and R5 the child Pool rights. Return the installed handle in R3.
@@ -379,8 +395,9 @@ pub const TASK_CLOSE: u64 = 0xd2;
 /// R2 names a Task with QUERY. Return state, member count, and zero.
 pub const TASK_INFO: u64 = 0xd3;
 
+use crate::object::Handle;
 #[cfg(feature = "userspace")]
-use crate::{object::Handle, status::StatusCode};
+use crate::status::StatusCode;
 #[cfg(feature = "userspace")]
 use core::arch::asm;
 
@@ -450,6 +467,19 @@ mod tests {
             (3 << 32) | 3
         );
         assert_eq!(space_map_rights(Rights::READ, u32::MAX) >> 32, u64::from(u32::MAX));
+    }
+
+    #[test]
+    fn occupant_growth_flag_is_outside_the_object_type() {
+        assert_eq!(ACTIVE_CSPACE.raw(), 0);
+        assert_eq!(CSPACE_OCCUPANT_GROWTH >> 32, 1);
+        assert_eq!(CSPACE_OCCUPANT_GROWTH as u32, 0);
+        let kind = crate::object::ObjectType::CSpace as u64;
+        assert_eq!(
+            crate::object::ObjectType::from_raw((kind | CSPACE_OCCUPANT_GROWTH) & !CSPACE_OCCUPANT_GROWTH),
+            Some(crate::object::ObjectType::CSpace)
+        );
+        assert_eq!(crate::object::ObjectType::from_raw(kind | CSPACE_OCCUPANT_GROWTH), None);
     }
 
     #[test]
