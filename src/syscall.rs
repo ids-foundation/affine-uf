@@ -34,8 +34,10 @@ pub const CAP_REVOKE: u64 = 0x07;
 /// own CSpace, which needs no capability but requires that the CSpace was
 /// created with `CSPACE_OCCUPANT_GROWTH` (OBJ-5a). R3 is the new slot count.
 pub const CSPACE_GROW: u64 = 0x08;
-/// Handle zero is never live. `CSPACE_GROW` and the CSpace operands of
-/// `CAP_MOVE` take it to mean the caller's active CSpace.
+/// Handle zero is never live. Where a call takes it, operand zero names the
+/// caller's own object of the type the call works on, without a capability:
+/// `ACTIVE_CSPACE` for `CSPACE_GROW` and the CSpace operands of `CAP_MOVE`,
+/// and `ACTIVE_BUDGET` for `BUDGET_INFO`. The two names are the same value.
 pub const ACTIVE_CSPACE: Handle = Handle::from_raw(0);
 /// A flag in R3 of `OBJ_CREATE` with the CSpace type, beside the object type
 /// in the low 32 bits: Threads that run in the new CSpace may grow it up to
@@ -394,6 +396,13 @@ pub const THREAD_CONFIG_TASK: u64 = 0xd1;
 pub const TASK_CLOSE: u64 = 0xd2;
 /// R2 names a Task with QUERY. Return state, member count, and zero.
 pub const TASK_INFO: u64 = 0xd3;
+/// R2 names a Budget with QUERY, or is `ACTIVE_BUDGET` for the Budget the
+/// caller is charged to. R3–R6 are zero. Return the Budget's deferral count
+/// in R3 (BUD-11), its priority ceiling in R4 and zero in R5.
+pub const BUDGET_INFO: u64 = 0xd4;
+/// The Budget the calling Thread is charged to, which the root task cannot
+/// name by a handle (BUD-7). See `ACTIVE_CSPACE` for the shared convention.
+pub const ACTIVE_BUDGET: Handle = Handle::from_raw(0);
 
 use crate::object::Handle;
 #[cfg(feature = "userspace")]

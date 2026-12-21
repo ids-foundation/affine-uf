@@ -10,6 +10,7 @@ compile_error!("the Affine userspace feature requires an s390x target");
 
 pub mod address;
 pub mod bootstrap;
+pub mod budget;
 pub mod crash;
 pub mod device;
 pub mod fault;
