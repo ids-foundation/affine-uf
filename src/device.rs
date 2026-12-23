@@ -155,6 +155,9 @@ pub const CSS_ECKD_WRITE_KEY_DATA: u64 = 12;
 /// Format-write records on one 3390 track and erase the rest of the track.
 /// Requires `Rights::MEDIUM_WRITE`.
 pub const CSS_ECKD_FORMAT: u64 = 13;
+/// A 3270 Write: the screen keeps what the data stream does not change. The
+/// buffer starts with the Write Control Character.
+pub const CSS_3270_WRITE: u64 = 14;
 
 /// True for the CSS operations that change data stored on the medium.
 pub const fn css_operation_writes_medium(operation: u64) -> bool {
