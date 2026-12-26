@@ -11,6 +11,11 @@ use crate::{
 use core::{arch::asm, marker::PhantomData};
 
 const MVCOS_MAX_BYTES: usize = 4096;
+/// Where a window accessor resumes after a `WINDOW` fault (WIN-8): this far
+/// past the address of the faulting instruction, its MVCOS. The accessor then
+/// returns [`WindowError::Fault`]. Whoever handles the Thread's faults replies
+/// `resume_with_edits` with that address; without one, the fault stands.
+pub const WINDOW_FAULT_RESUME: u64 = 10;
 // MVCOS operand-access controls use the PoP MSB numbering. The valid bit is
 // the low bit of each half and the address-space-control occupies two bits.
 const DESTINATION_PRIMARY: u64 = 0x0001_0000;
@@ -24,6 +29,10 @@ pub enum WindowError {
     OutOfRange,
     ReadOnly,
     Unbound,
+    /// The window was taken away during the access (WIN-8), as a lent one is
+    /// when the caller dies or its call times out. Part of the bytes may
+    /// have been copied.
+    Fault,
 }
 
 impl From<StatusCode> for WindowError {
@@ -110,7 +119,9 @@ impl Window {
             let length = (destination.len() - completed).min(MVCOS_MAX_BYTES);
             let window_offset = offset + completed as u64;
             let destination = unsafe { destination.as_mut_ptr().add(completed) };
-            unsafe { copy_from_window(self.alet, window_offset, destination, length) };
+            if unsafe { copy_from_window(self.alet, window_offset, destination, length) } {
+                return Err(WindowError::Fault);
+            }
             completed += length;
         }
         Ok(())
@@ -127,7 +138,9 @@ impl Window {
             let length = (source.len() - completed).min(MVCOS_MAX_BYTES);
             let window_offset = offset + completed as u64;
             let source = unsafe { source.as_ptr().add(completed) };
-            unsafe { copy_to_window(self.alet, window_offset, source, length) };
+            if unsafe { copy_to_window(self.alet, window_offset, source, length) } {
+                return Err(WindowError::Fault);
+            }
             completed += length;
         }
         Ok(())
@@ -220,44 +233,74 @@ impl<'reply> LentWindow<'reply> {
     }
 }
 
-unsafe fn copy_from_window(alet: u32, offset: u64, destination: *mut u8, length: usize) {
+/// `true` if the copy faulted and was resumed ([`WINDOW_FAULT_RESUME`]).
+unsafe fn copy_from_window(alet: u32, offset: u64, destination: *mut u8, length: usize) -> bool {
     let length = length as u64;
+    let failed: u64;
     unsafe {
         asm!(
             ".machine push",
             ".machine z13",
             "sar %a5,%r1",
             "llilf %r0,{controls}",
+            "lghi %r3,0",
+            "3:",
             "mvcos 0(%r4),0(%r5),%r6",
+            // Four bytes: an explicit BRC is never widened.
+            "brc 15,2f",
+            // The fault handler resumes here.
+            ".ifne (. - 3b) - {resume}",
+            ".error \"window fault landing moved\"",
+            ".endif",
+            "lghi %r3,1",
+            "2:",
             ".machine pop",
             in("r1") u64::from(alet),
             in("r4") destination,
             in("r5") offset,
             in("r6") length,
             out("r0") _,
+            out("r3") failed,
+            resume = const WINDOW_FAULT_RESUME,
             controls = const DESTINATION_PRIMARY | SOURCE_ACCESS_REGISTER,
             options(nostack),
         );
     }
+    failed != 0
 }
 
-unsafe fn copy_to_window(alet: u32, offset: u64, source: *const u8, length: usize) {
+/// `true` if the copy faulted and was resumed ([`WINDOW_FAULT_RESUME`]).
+unsafe fn copy_to_window(alet: u32, offset: u64, source: *const u8, length: usize) -> bool {
     let length = length as u64;
+    let failed: u64;
     unsafe {
         asm!(
             ".machine push",
             ".machine z13",
             "sar %a5,%r1",
             "llilf %r0,{controls}",
+            "lghi %r3,0",
+            "3:",
             "mvcos 0(%r5),0(%r4),%r6",
+            // Four bytes: an explicit BRC is never widened.
+            "brc 15,2f",
+            // The fault handler resumes here.
+            ".ifne (. - 3b) - {resume}",
+            ".error \"window fault landing moved\"",
+            ".endif",
+            "lghi %r3,1",
+            "2:",
             ".machine pop",
             in("r1") u64::from(alet),
             in("r4") source,
             in("r5") offset,
             in("r6") length,
             out("r0") _,
+            out("r3") failed,
+            resume = const WINDOW_FAULT_RESUME,
             controls = const DESTINATION_ACCESS_REGISTER | SOURCE_PRIMARY,
             options(nostack),
         );
     }
+    failed != 0
 }
