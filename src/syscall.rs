@@ -177,6 +177,9 @@ pub const THREAD_EXIT: u64 = 0xcb;
 /// priority ceiling. The Budget takes the parent's CPU. Its ceiling, quota
 /// and share of the CPU are bounded by what the parent has left (BUD-1).
 pub const BUDGET_CONFIG: u64 = 0xcc;
+/// Set in the ceiling operand of `budget_config`: the Budget's Thread may
+/// run on while its CPU has nothing with quota to run (BUD-12).
+pub const BUDGET_EXTRA_TIME: u64 = 1 << 8;
 /// R2 names a Thread with QUERY. Return the generation of its active Port,
 /// Signal or futex wait in R3, or zero when there is no published wait.
 /// R3–R6 are zero on entry.
